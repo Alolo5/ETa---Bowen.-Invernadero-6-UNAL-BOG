@@ -835,3 +835,375 @@ def graficar_variables_con_iaf(df_est, df_iaf, col_iaf="IAF T2", col_tiempo="Tim
         plt.savefig(ruta_guardado, dpi=300, bbox_inches="tight")
 
     plt.show()
+
+
+#======================================================================================================================
+#===============================================Graficar para el qc ===================================================
+#======================================================================================================================
+ESTILO_VARIABLES_QC = {
+    "°C Air Temperature": {"color": "#EA580C", "titulo": "Temperatura del Aire", "ylabel": "Temperatura [°C]"},
+    "°C Soil Temperature": {"color": "#9A3412", "titulo": "Temperatura del Suelo (TEROS 12)", "ylabel": "Temperatura [°C]"},
+    "°C Soil Temperature.1": {"color": "#B45309", "titulo": "Temperatura del Suelo (TEROS 21)", "ylabel": "Temperatura [°C]"},
+    "°C Anemometer Temp": {"color": "#DB2777", "titulo": "Temperatura Sónica del Anemómetro", "ylabel": "Temperatura [°C]"},
+    "RH Relative Humidity": {"color": "#0284C7", "titulo": "Humedad Relativa", "ylabel": "Humedad Relativa [%]"},
+    "m³/m³ Water Content": {"color": "#1D4ED8", "titulo": "Contenido Volumétrico de Agua (VWC)", "ylabel": "VWC [m³/m³]"},
+    "mS/cm Bulk EC": {"color": "#7C3AED", "titulo": "Conductividad Eléctrica Aparente (Bulk EC)", "ylabel": "Bulk EC [mS/cm]"},
+    "kPa Matric Potential": {"color": "#0F766E", "titulo": "Potencial Mátrico del Suelo", "ylabel": "Potencial Mátrico [kPa]"},
+    "W/m² Solar Radiation": {"color": "#4F46E5", "titulo": "Radiación Solar Global", "ylabel": "Radiación Solar [W/m²]"},
+    "µmol·m⁻²·s⁻¹ PPFD": {"color": "#059669", "titulo": "Densidad de Flujo Fotónico (PPFD)", "ylabel": "PPFD [µmol·m⁻²·s⁻¹]"},
+    "m/s Wind Speed": {"color": "#0D9488", "titulo": "Velocidad del Viento", "ylabel": "Velocidad [m/s]"},
+    "m/s Gust Speed": {"color": "#4338CA", "titulo": "Velocidad de Ráfaga", "ylabel": "Ráfaga [m/s]"},
+    "° Wind Direction": {"color": "#475569", "titulo": "Dirección del Viento", "ylabel": "Dirección [°]"},
+    "kPa Atmospheric Pressure": {"color": "#334155", "titulo": "Presión Atmosférica", "ylabel": "Presión [kPa]"},
+    "kPa Reference Pressure": {"color": "#64748B", "titulo": "Presión de Referencia", "ylabel": "Presión [kPa]"},
+}
+
+
+MAPA_D03_VARS = {
+    "flag_01_psicrometria_orden": ["°C Air Temperature", "RH Relative Humidity", "kPa Atmospheric Pressure"],
+    "flag_02_condensacion_anem": ["°C Anemometer Temp", "m/s Wind Speed", "m/s Gust Speed"],
+    "flag_03_diff_temp_aire": ["°C Air Temperature", "°C Anemometer Temp"],
+    "flag_04_ppfd_nocturno": ["µmol·m⁻²·s⁻¹ PPFD"],
+    "flag_05_ratio_par_srad": ["W/m² Solar Radiation", "µmol·m⁻²·s⁻¹ PPFD"],
+    "flag_06_gust_menor_wind": ["m/s Wind Speed", "m/s Gust Speed"],
+    "flag_07_diff_presion": ["kPa Atmospheric Pressure", "kPa Reference Pressure"],
+    "flag_08_incoherencia_suelo_hidr": ["m³/m³ Water Content", "kPa Matric Potential"],
+    "flag_09_diff_temp_suelo": ["°C Soil Temperature", "°C Soil Temperature.1"],
+}
+
+
+def _obtener_mascaras_qc(
+    df_est, var, dfs_todos=None, df_errores_fisicos=None, df_qc_cruzado=None, mapa_d03=None
+):
+    """Extrae máscaras booleanas de Errores (D01) y Sospechosos (D02 ∪ D03) para una variable."""
+    n = len(df_est)
+    m_err = np.zeros(n, dtype=bool)
+    m_sosp = np.zeros(n, dtype=bool)
+
+    if mapa_d03 is None:
+        mapa_d03 = MAPA_D03_VARS
+
+    # Localizar el DataFrame individual de la variable dentro de dfs_todos
+    df_v = None
+    if dfs_todos is not None:
+        if var in dfs_todos:
+            df_v = dfs_todos[var]
+        else:
+            for cand in dfs_todos.values():
+                if var in cand.columns:
+                    df_v = cand
+                    break
+
+    # 1. Errores (D01 - Rango físico / instrumental)
+    if df_v is not None and "error_rango" in df_v.columns:
+        m_err |= df_v["error_rango"].fillna(False).to_numpy()
+    elif df_errores_fisicos is not None and f"error_{var}" in df_errores_fisicos.columns:
+        m_err |= df_errores_fisicos[f"error_{var}"].fillna(False).to_numpy()
+
+    # 2. Sospechosos Nivel 2 (D02 - Consistencia dinámica)
+    if df_v is not None and "flag_sospechoso_total" in df_v.columns:
+        m_sosp |= df_v["flag_sospechoso_total"].fillna(False).to_numpy()
+
+    # 3. Sospechosos Nivel 3 (D03 - Consistencia cruzada)
+    if df_qc_cruzado is not None:
+        for flag_c, cols_afectadas in mapa_d03.items():
+            if var in cols_afectadas and flag_c in df_qc_cruzado.columns:
+                m_sosp |= df_qc_cruzado[flag_c].fillna(False).to_numpy()
+
+    # Priorizar Error (rojo) si el mismo punto también fue marcado como sospechoso
+    m_sosp = m_sosp & (~m_err)
+    return m_err, m_sosp
+
+
+def _estilo_por_variable(col_var):
+    """Asigna color, título y etiqueta por palabras clave (insensible a símbolos o espacios)."""
+    v = col_var.lower()
+    if "soil temp" in v and (".1" in v or "21" in v):
+        return {"color": "#D97706", "titulo": "Temperatura del Suelo (TEROS 21)", "ylabel": "Temp. Suelo [°C]"}
+    if "soil temp" in v:
+        return {"color": "#B45309", "titulo": "Temperatura del Suelo (TEROS 12)", "ylabel": "Temp. Suelo [°C]"}
+    if "anemometer" in v:
+        return {"color": "#DB2777", "titulo": "Temperatura Sónica del Anemómetro", "ylabel": "Temp. Sónica [°C]"}
+    if "air temp" in v or "temp aire" in v:
+        return {"color": "#EA580C", "titulo": "Temperatura del Aire", "ylabel": "Temp. Aire [°C]"}
+    if "humidity" in v or "hum relativa" in v or v.startswith("rh"):
+        return {"color": "#0284C7", "titulo": "Humedad Relativa", "ylabel": "Humedad Relativa [%]"}
+    if "water content" in v or "vwc" in v:
+        return {"color": "#2563EB", "titulo": "Contenido Volumétrico de Agua (VWC)", "ylabel": "VWC [m³/m³]"}
+    if "bulk ec" in v or "ec" in v:
+        return {"color": "#7C3AED", "titulo": "Conductividad Eléctrica Aparente (Bulk EC)", "ylabel": "Bulk EC [mS/cm]"}
+    if "matric" in v or "potential" in v:
+        return {"color": "#0D9488", "titulo": "Potencial Mátrico del Suelo", "ylabel": "Potencial Mátrico [kPa]"}
+    if "solar" in v or "rad" in v:
+        return {"color": "#4F46E5", "titulo": "Radiación Solar Global", "ylabel": "Radiación Solar [W/m²]"}
+    if "ppfd" in v:
+        return {"color": "#059669", "titulo": "Densidad de Flujo Fotónico (PPFD)", "ylabel": "PPFD [µmol·m⁻²·s⁻¹]"}
+    if "gust" in v or "rafaga" in v:
+        return {"color": "#6D28D9", "titulo": "Velocidad de Ráfaga", "ylabel": "Ráfaga [m/s]"}
+    if "wind speed" in v or "vel viento" in v:
+        return {"color": "#0891B2", "titulo": "Velocidad del Viento", "ylabel": "Velocidad [m/s]"}
+    if "wind dir" in v or "dir viento" in v:
+        return {"color": "#64748B", "titulo": "Dirección del Viento", "ylabel": "Dirección [°]"}
+    if "reference pressure" in v:
+        return {"color": "#475569", "titulo": "Presión de Referencia", "ylabel": "Presión [kPa]"}
+    if "pressure" in v:
+        return {"color": "#334155", "titulo": "Presión Atmosférica", "ylabel": "Presión [kPa]"}
+    return {"color": "#0F766E", "titulo": col_var, "ylabel": col_var}
+
+
+def _obtener_mascaras_qc(
+    df_est, var, dfs_todos=None, df_errores_fisicos=None, df_qc_cruzado=None, mapa_d03=None
+):
+    """Extrae máscaras booleanas de Errores (D01) y Sospechosos (D02 ∪ D03) para una variable."""
+    n = len(df_est)
+    m_err = np.zeros(n, dtype=bool)
+    m_sosp = np.zeros(n, dtype=bool)
+
+    if mapa_d03 is None:
+        mapa_d03 = MAPA_D03_VARS
+
+    df_v = None
+    if dfs_todos is not None:
+        if var in dfs_todos:
+            df_v = dfs_todos[var]
+        else:
+            for cand in dfs_todos.values():
+                if var in cand.columns:
+                    df_v = cand
+                    break
+
+    if df_v is not None and "error_rango" in df_v.columns:
+        m_err |= df_v["error_rango"].fillna(False).to_numpy()
+    elif df_errores_fisicos is not None and f"error_{var}" in df_errores_fisicos.columns:
+        m_err |= df_errores_fisicos[f"error_{var}"].fillna(False).to_numpy()
+
+    if df_v is not None and "flag_sospechoso_total" in df_v.columns:
+        m_sosp |= df_v["flag_sospechoso_total"].fillna(False).to_numpy()
+
+    if df_qc_cruzado is not None:
+        for flag_c, cols_afectadas in mapa_d03.items():
+            if var in cols_afectadas and flag_c in df_qc_cruzado.columns:
+                m_sosp |= df_qc_cruzado[flag_c].fillna(False).to_numpy()
+
+    m_sosp = m_sosp & (~m_err)
+    return m_err, m_sosp
+
+
+def _aplicar_estilo_limpio(ax, tiene_segundo_eje=False):
+    ax.set_facecolor("#FFFFFF")
+    ax.grid(True, linestyle="--", linewidth=0.7, color="#E2E8F0", alpha=0.9, zorder=0)
+    ax.spines["top"].set_visible(False)
+    ax.spines["left"].set_color("#CBD5E1")
+    ax.spines["bottom"].set_color("#CBD5E1")
+    if not tiene_segundo_eje:
+        ax.spines["right"].set_visible(False)
+    else:
+        ax.spines["right"].set_color("#CBD5E1")
+    ax.tick_params(axis="x", colors="#334155", labelsize=9.5)
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=6, maxticks=12))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
+
+
+def graficar_dos_var(
+    df_est,
+    color1,
+    color2,
+    ylabel1,
+    ylabel2,
+    var1,
+    var2,
+    posley,
+    titulo,
+    df_riego=None,
+    ley1="",
+    ley2="",
+    dfs_todos=None,
+    df_errores_fisicos=None,
+    df_qc_cruzado=None,
+    mapa_d03=None,
+    grosor_linea=0.65,
+    ruta_guardado=None,
+):
+    fig, ax = plt.subplots(figsize=(18, 6.5), dpi=120)
+    fig.patch.set_facecolor("#FFFFFF")
+
+    tiene_twin = bool(var2) and (ylabel1 != ylabel2)
+    _aplicar_estilo_limpio(ax, tiene_segundo_eje=tiene_twin)
+
+    ax.set_xlabel("Fecha", fontsize=10.5, fontweight="bold", color="#1E293B", labelpad=8)
+    ax.set_ylabel(ylabel1, fontsize=10.5, fontweight="bold", color=color1, labelpad=8)
+    fig1 = ax.plot(
+        df_est["Timestamp"],
+        df_est[var1],
+        linewidth=grosor_linea,
+        label=ylabel1,
+        color=color1,
+        alpha=0.92,
+        zorder=2,
+    )
+    ax.tick_params(axis="y", labelcolor=color1, colors=color1, labelsize=9.5)
+
+    ax1 = None
+    if var2:
+        ax1 = ax.twinx() if tiene_twin else ax
+        if tiene_twin:
+            ax1.spines["top"].set_visible(False)
+            ax1.spines["left"].set_visible(False)
+            ax1.spines["bottom"].set_visible(False)
+            ax1.spines["right"].set_color("#CBD5E1")
+        ax1.set_ylabel(ylabel2, fontsize=10.5, fontweight="bold", color=color2, labelpad=8)
+        fig2 = ax1.plot(
+            df_est["Timestamp"],
+            df_est[var2],
+            linewidth=grosor_linea,
+            label=ylabel2,
+            color=color2,
+            alpha=0.92,
+            zorder=2,
+        )
+        ax1.tick_params(axis="y", labelcolor=color2, colors=color2, labelsize=9.5)
+
+    # Superponer banderas de QC (Sospechosos en amarillo, Errores en rojo)
+    hay_qc = any(x is not None for x in (dfs_todos, df_errores_fisicos, df_qc_cruzado))
+    handles_qc, labels_qc = [], []
+
+    if hay_qc:
+        pares = [(ax, var1)]
+        if var2 and ax1 is not None:
+            pares.append((ax1, var2))
+
+        total_sosp = 0
+        total_err = 0
+        sc_sosp_ref = None
+        sc_err_ref = None
+
+        for eje_actual, col_actual in pares:
+            m_err, m_sosp = _obtener_mascaras_qc(
+                df_est,
+                col_actual,
+                dfs_todos=dfs_todos,
+                df_errores_fisicos=df_errores_fisicos,
+                df_qc_cruzado=df_qc_cruzado,
+                mapa_d03=mapa_d03,
+            )
+            n_sosp = int(m_sosp.sum())
+            n_err = int(m_err.sum())
+            total_sosp += n_sosp
+            total_err += n_err
+
+            if n_sosp > 0:
+                sc = eje_actual.scatter(
+                    df_est.loc[m_sosp, "Timestamp"],
+                    df_est.loc[m_sosp, col_actual],
+                    color="#FACC15",
+                    edgecolors="#854D0E",
+                    linewidths=0.65,
+                    s=34,
+                    marker="o",
+                    alpha=0.95,
+                    zorder=4,
+                )
+                if sc_sosp_ref is None:
+                    sc_sosp_ref = sc
+
+            if n_err > 0:
+                sc = eje_actual.scatter(
+                    df_est.loc[m_err, "Timestamp"],
+                    df_est.loc[m_err, col_actual],
+                    color="#DC2626",
+                    edgecolors="#FFFFFF",
+                    linewidths=0.9,
+                    s=75,
+                    marker="X",
+                    alpha=1.0,
+                    zorder=5,
+                )
+                if sc_err_ref is None:
+                    sc_err_ref = sc
+
+        if sc_sosp_ref is not None:
+            handles_qc.append(sc_sosp_ref)
+            labels_qc.append(f"Sospechoso D02/D03 (n = {total_sosp})")
+        if sc_err_ref is not None:
+            handles_qc.append(sc_err_ref)
+            labels_qc.append(f"Error D01 (n = {total_err})")
+
+    handles_riego, labels_riego = [], []
+    if df_riego is not None and len(df_riego) > 0:
+        linea_r = None
+        for fecha in df_riego["Fecha"]:
+            linea_r = ax.axvline(
+                x=pd.Timestamp(fecha), color="#38BDF8", linestyle=":", linewidth=1.0, alpha=0.5, zorder=1
+            )
+        if linea_r is not None:
+            handles_riego.append(linea_r)
+            labels_riego.append("Evento de riego")
+
+    if var2:
+        figg = fig1 + fig2
+        labels = [ley1, ley2] if (ley1 and ley2) else [l.get_label() for l in figg]
+    else:
+        figg = fig1
+        labels = [ley1] if ley1 else [l.get_label() for l in figg]
+
+    ax.legend(
+        figg + handles_qc + handles_riego,
+        labels + labels_qc + labels_riego,
+        loc=posley,
+        frameon=True,
+        facecolor="#F8FAFC",
+        edgecolor="#CBD5E1",
+        framealpha=0.95,
+        fontsize=9.5,
+    )
+
+    ax.set_title(titulo, fontsize=13, fontweight="bold", color="#0F172A", pad=12)
+    fig.tight_layout()
+
+    if ruta_guardado is not None:
+        plt.savefig(ruta_guardado, dpi=300, bbox_inches="tight")
+
+    plt.show()
+
+
+def graficar_todas_qc(
+    df_est,
+    dfs_todos,
+    df_errores_fisicos=None,
+    df_qc_cruzado=None,
+    df_riego=None,
+    grosor_linea=0.65,
+    carpeta_salida=None,
+):
+    """Genera una gráfica individual con línea fina y color temático propio para cada variable."""
+    for etiqueta, df_v in dfs_todos.items():
+        cols_raw = [c for c in df_v.columns if c not in ("Timestamp", "error_rango") and not c.startswith("flag_")]
+        col_var = cols_raw[0] if cols_raw else etiqueta
+        if col_var not in df_est.columns:
+            continue
+
+        estilo = _estilo_por_variable(col_var)
+
+        ruta = None
+        if carpeta_salida is not None:
+            nombre_limpio = "".join(ch if ch.isalnum() else "_" for ch in col_var).strip("_")
+            ruta = f"{carpeta_salida}/{nombre_limpio}_qc.png"
+
+        graficar_dos_var(
+            df_est=df_est,
+            color1=estilo["color"],
+            color2="",
+            ylabel1=estilo["ylabel"],
+            ylabel2="",
+            var1=col_var,
+            var2=None,
+            posley="upper left",
+            titulo=f"Control de Calidad — {estilo['titulo']}",
+            df_riego=df_riego,
+            ley1=estilo["titulo"],
+            dfs_todos=dfs_todos,
+            df_errores_fisicos=df_errores_fisicos,
+            df_qc_cruzado=df_qc_cruzado,
+            grosor_linea=grosor_linea,
+            ruta_guardado=ruta,
+        )
